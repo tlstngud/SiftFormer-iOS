@@ -189,6 +189,18 @@ Inference latency:
 let (avgMs, p50Ms, fps) = classifier.measureLatency()   // run on a real device
 ```
 
+### Included sample test set
+
+This repo ships a **1,000-clip sample test set** in [`BenchmarkData/`](BenchmarkData)
+(250 per class, driver-facing in-vehicle footage) so you can run the benchmark
+out of the box:
+
+```swift
+let items = SiftFormer.labeledVideos(inDirectory: URL(fileURLWithPath: "BenchmarkData"))
+let result = await (try SiftFormer()).benchmark(videos: items)
+print(result.report)
+```
+
 ### Reference accuracy
 
 Held-out test set of driver-facing in-vehicle footage:
