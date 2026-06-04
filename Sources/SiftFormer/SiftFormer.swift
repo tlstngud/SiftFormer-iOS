@@ -14,6 +14,7 @@ import Foundation
 import Metal
 import CoreVideo
 import CoreGraphics
+import CoreImage
 import AVFoundation
 
 /// Errors thrown by ``SiftFormer``.
@@ -113,7 +114,9 @@ public final class SiftFormer {
     public func predict(pixelBuffers: [CVPixelBuffer]) throws -> SiftFormerPrediction {
         guard !pixelBuffers.isEmpty else { throw SiftFormerError.noFrames }
         let sampled = Self.uniformSample(pixelBuffers, count: Self.frameCount)
-        let video = BaramNuriInference.preprocessPixelBuffers(sampled)
+        // Bilinear resize (CoreGraphics) to match the training/video preprocessing.
+        let frames = sampled.map { Self.normalize(pixelBuffer: $0) }
+        let video = BaramNuriInference.preprocessFrames(frames)
         return Self.wrap(engine.predict(video: video))
     }
 
@@ -183,6 +186,17 @@ public final class SiftFormer {
             frames.append(normalize(cgImage: cg))
         }
         return frames
+    }
+
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    /// Render a CVPixelBuffer into 224×224 (bilinear) and produce a normalized CHW array.
+    static func normalize(pixelBuffer pb: CVPixelBuffer) -> [Float] {
+        let ci = CIImage(cvPixelBuffer: pb)
+        guard let cg = ciContext.createCGImage(ci, from: ci.extent) else {
+            return [Float](repeating: 0, count: 3 * inputSize * inputSize)
+        }
+        return normalize(cgImage: cg)
     }
 
     /// Render a CGImage into 224×224 RGBA and produce a normalized CHW float array.

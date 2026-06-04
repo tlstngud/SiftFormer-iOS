@@ -33,9 +33,9 @@ then add `"SiftFormer"` to your target's dependencies.
 - **Create once, reuse.** `init()` loads the model and compiles kernels — keep a
   single instance alive.
 - **Not thread-safe.** Run `predict(...)` calls serially (e.g. on one queue).
-- **Pixel format:** `predict(pixelBuffers:)` expects `kCVPixelFormatType_32BGRA`
-  buffers — the `AVCaptureVideoDataOutput` default. The video-file and
-  raw-frame paths have no such constraint.
+- **Pixel format:** `predict(pixelBuffers:)` accepts any standard camera buffer
+  (BGRA or YUV) — it resizes with CoreImage/CoreGraphics (bilinear), matching the
+  training-time preprocessing.
 - `init()` throws `SiftFormerError.metalUnavailable` where there is no GPU.
 
 ---
