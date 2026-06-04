@@ -1,0 +1,1890 @@
+// ============================================================================
+// BaramNuri V2 — iOS Metal Compute Shaders
+// Complete inference kernel set for Apple M/A-series GPUs
+//
+// Includes:
+//   - Selective Scan (Mamba2 SSD core)
+//   - Fused Conv1d + SiLU
+//   - Fused RMSNorm + SiLU Gate (threadgroup-parallel)
+//   - LayerNorm (threadgroup-parallel)
+//   - Fused Softplus + Selective Scan
+//   - Dual Gather + Weight
+//   - Matrix Multiply (tiled)
+//   - Attention: Softmax, Scaled Dot-Product
+//   - Activations: GELU, SiLU, Sigmoid
+//   - Utility: ElementAdd, Mean Pool, TopK, Conv2d Patch Embed
+// ============================================================================
+
+#include <metal_stdlib>
+using namespace metal;
+
+// ============================================================================
+// Constants (BaramNuri V2 v2.8.0)
+// ============================================================================
+constant int NHEADS    = 8;
+constant int HEADDIM   = 64;
+constant int D_STATE   = 64;
+constant int NGROUPS   = 1;
+constant int HEADS_PER_GROUP = 8;
+
+// ============================================================================
+// Inline helpers
+// ============================================================================
+inline float softplus(float x) {
+    if (x > 20.0f) return x;
+    return log(1.0f + exp(x));
+}
+
+inline float silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+// Abramowitz & Stegun erf approximation (max error ~1.5e-7)
+inline float erf_approx(float x) {
+    float sign_x = (x >= 0.0f) ? 1.0f : -1.0f;
+    float ax = abs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t)
+              + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f)
+              * t * exp(-ax * ax);
+    return sign_x * y;
+}
+
+inline float gelu_approx(float x) {
+    // Exact GELU using erf (matches PyTorch F.gelu default)
+    return 0.5f * x * (1.0f + erf_approx(x * 0.7071067811865475f));
+}
+
+// ============================================================================
+// Selective Scan — FP16 (primary for iOS)
+// ============================================================================
+struct ScanParams {
+    int batch_size;
+    int seq_len;
+};
+
+kernel void selective_scan_f16(
+    device const float* x           [[buffer(0)]],
+    device const float* dt          [[buffer(1)]],
+    device const float* A           [[buffer(2)]],
+    device const float* B_ssm       [[buffer(3)]],
+    device const float* C_ssm       [[buffer(4)]],
+    device const float* D_skip      [[buffer(5)]],
+    device float* y                 [[buffer(6)]],
+    constant ScanParams& params    [[buffer(7)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int b    = tid.x;
+    const int head = tid.y;
+    const int d    = tid.z;
+
+    if (b >= params.batch_size || head >= NHEADS || d >= HEADDIM) return;
+
+    const int L = params.seq_len;
+    const float A_val = float(A[head]);
+    const float D_val = float(D_skip[head]);
+    const int group = head / HEADS_PER_GROUP;
+
+    float h[D_STATE];
+    for (int s = 0; s < D_STATE; s++) h[s] = 0.0f;
+
+    for (int t = 0; t < L; t++) {
+        const float dt_val = float(dt[(b * L + t) * NHEADS + head]);
+        const float dA = exp(dt_val * A_val);
+        const float x_val = float(x[((b * L + t) * NHEADS + head) * HEADDIM + d]);
+
+        const int bc_base = (b * L + t) * NGROUPS * D_STATE + group * D_STATE;
+        const float dt_x = dt_val * x_val;
+
+        float y_val = 0.0f;
+        for (int s = 0; s < D_STATE; s++) {
+            h[s] = dA * h[s] + dt_x * float(B_ssm[bc_base + s]);
+            y_val += h[s] * float(C_ssm[bc_base + s]);
+        }
+
+        y_val += x_val * D_val;
+        y[((b * L + t) * NHEADS + head) * HEADDIM + d] = float(y_val);
+    }
+}
+
+// ============================================================================
+// Fused Softplus + Selective Scan — FP16
+// ============================================================================
+struct ScanFusedParams {
+    int batch_size;
+    int seq_len;
+    int nheads;
+};
+
+// Legacy two-pass scan (kept for reference, has y_lo overflow for L>30)
+kernel void selective_scan_f16_fused(
+    device const float* x           [[buffer(0)]],
+    device const float* dt_raw      [[buffer(1)]],
+    device const float* A           [[buffer(2)]],
+    device const float* B_ssm       [[buffer(3)]],
+    device const float* C_ssm       [[buffer(4)]],
+    device const float* D_skip      [[buffer(5)]],
+    device float* y                 [[buffer(6)]],
+    device const float* dt_bias     [[buffer(7)]],
+    constant ScanFusedParams& params [[buffer(8)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int b    = tid.x;
+    const int head = tid.y;
+    const int d    = tid.z;
+
+    if (b >= params.batch_size || head >= NHEADS || d >= HEADDIM) return;
+
+    const int L = params.seq_len;
+    const float A_val = float(A[head]);
+    const float D_val = float(D_skip[head]);
+    const float bias_val = float(dt_bias[head]);
+    const int group = head / HEADS_PER_GROUP;
+    const int HALF_STATE = D_STATE / 2;  // 32
+
+    // Pass 1: states 0..31 → write partial to output buffer
+    float h_lo[32];
+    for (int s = 0; s < HALF_STATE; s++) h_lo[s] = 0.0f;
+
+    for (int t = 0; t < L; t++) {
+        float raw = float(dt_raw[(b * L + t) * NHEADS + head]) + bias_val;
+        float dt_val = (raw > 20.0f) ? raw : log(1.0f + exp(raw));
+        const float dA = exp(dt_val * A_val);
+        const float x_val = float(x[((b * L + t) * NHEADS + head) * HEADDIM + d]);
+        const int bc_base = (b * L + t) * NGROUPS * D_STATE + group * D_STATE;
+        const float dt_x = dt_val * x_val;
+
+        float partial = 0.0f;
+        for (int s = 0; s < HALF_STATE; s++) {
+            h_lo[s] = dA * h_lo[s] + dt_x * float(B_ssm[bc_base + s]);
+            partial += h_lo[s] * float(C_ssm[bc_base + s]);
+        }
+        // Store partial in output buffer (overwritten in pass 2)
+        y[((b * L + t) * NHEADS + head) * HEADDIM + d] = float(partial);
+    }
+
+    // Pass 2: states 32..63 → read partial from output, combine, write final
+    float h_hi[32];
+    for (int s = 0; s < HALF_STATE; s++) h_hi[s] = 0.0f;
+
+    for (int t = 0; t < L; t++) {
+        float raw = float(dt_raw[(b * L + t) * NHEADS + head]) + bias_val;
+        float dt_val = (raw > 20.0f) ? raw : log(1.0f + exp(raw));
+        const float dA = exp(dt_val * A_val);
+        const float x_val = float(x[((b * L + t) * NHEADS + head) * HEADDIM + d]);
+        const int bc_base = (b * L + t) * NGROUPS * D_STATE + group * D_STATE;
+        const float dt_x = dt_val * x_val;
+
+        float partial = 0.0f;
+        for (int s = 0; s < HALF_STATE; s++) {
+            h_hi[s] = dA * h_hi[s] + dt_x * float(B_ssm[bc_base + HALF_STATE + s]);
+            partial += h_hi[s] * float(C_ssm[bc_base + HALF_STATE + s]);
+        }
+
+        // Read pass-1 partial from output, combine with pass-2 partial
+        const int out_idx = ((b * L + t) * NHEADS + head) * HEADDIM + d;
+        float y_lo = float(y[out_idx]);
+        y[out_idx] = float(y_lo + partial + x_val * D_val);
+    }
+}
+
+// ============================================================================
+// Optimized: Shared Memory Cooperative Scan — FP16
+// Single-pass with threadgroup shared memory for B, C, dt.
+// 64 threads per threadgroup (one per headdim), cooperatively load
+// B[64], C[64], dt shared among all threads — 64x bandwidth reduction.
+// ============================================================================
+kernel void selective_scan_f16_shared(
+    device const float* x           [[buffer(0)]],
+    device const float* dt_raw      [[buffer(1)]],
+    device const float* A           [[buffer(2)]],
+    device const float* B_ssm       [[buffer(3)]],
+    device const float* C_ssm       [[buffer(4)]],
+    device const float* D_skip      [[buffer(5)]],
+    device float* y                 [[buffer(6)]],
+    device const float* dt_bias     [[buffer(7)]],
+    constant ScanFusedParams& params [[buffer(8)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint  tid [[thread_index_in_threadgroup]])
+{
+    const int b    = gid.x;
+    const int head = gid.y;
+    const int d    = gid.z;  // = tid (within threadgroup of 64)
+
+    if (b >= params.batch_size || head >= params.nheads || d >= HEADDIM) return;
+
+    const int L = params.seq_len;
+    const float A_val = float(A[head]);
+    const float D_val = float(D_skip[head]);
+    const float bias_val = float(dt_bias[head]);
+    const int group = head / HEADS_PER_GROUP;
+
+    // Shared memory: cooperative loading of B, C, dt (read once, shared by 64 threads)
+    threadgroup float B_shared[D_STATE];
+    threadgroup float C_shared[D_STATE];
+    threadgroup float dt_shared;
+
+    // Hidden state: all 64 states in registers (256 bytes per thread)
+    float h[D_STATE];
+    for (int s = 0; s < D_STATE; s++) h[s] = 0.0f;
+
+    for (int t = 0; t < L; t++) {
+        // Cooperative load: thread d loads B[d] and C[d]
+        const int bc_base = (b * L + t) * NGROUPS * D_STATE + group * D_STATE;
+        B_shared[tid] = B_ssm[bc_base + tid];
+        C_shared[tid] = C_ssm[bc_base + tid];
+
+        // One thread loads dt (shared by all 64 threads)
+        if (tid == 0) {
+            float raw = float(dt_raw[(b * L + t) * NHEADS + head]) + bias_val;
+            dt_shared = (raw > 20.0f) ? raw : log(1.0f + exp(raw));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Per-thread: read own x, compute scan step
+        const float dt_val = dt_shared;
+        const float dA = exp(dt_val * A_val);
+        const float x_val = float(x[((b * L + t) * NHEADS + head) * HEADDIM + d]);
+        const float dt_x = dt_val * x_val;
+
+        float y_val = 0.0f;
+        for (int s = 0; s < D_STATE; s++) {
+            h[s] = dA * h[s] + dt_x * float(B_shared[s]);
+            y_val += h[s] * float(C_shared[s]);
+        }
+
+        y_val += x_val * D_val;
+        y[((b * L + t) * NHEADS + head) * HEADDIM + d] = float(y_val);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ============================================================================
+// Depthwise Causal Conv1d + SiLU — FP16
+// ============================================================================
+struct Conv1dParams {
+    int batch_size;
+    int seq_len;
+    int channels;
+    int kernel_size;
+};
+
+kernel void depthwise_conv1d_silu_f16(
+    device const float* input       [[buffer(0)]],
+    device const float* weight      [[buffer(1)]],
+    device const float* bias        [[buffer(2)]],
+    device float* output            [[buffer(3)]],
+    constant Conv1dParams& params  [[buffer(4)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int b = tid.x;
+    const int t = tid.y;
+    const int c = tid.z;
+
+    if (b >= params.batch_size || t >= params.seq_len || c >= params.channels) return;
+
+    const int L = params.seq_len;
+    const int K = params.kernel_size;
+
+    float sum = float(bias[c]);
+    for (int k = 0; k < K; k++) {
+        int src_t = t - k;
+        if (src_t >= 0) {
+            sum += float(input[(b * L + src_t) * params.channels + c]) *
+                   float(weight[c * K + k]);
+        }
+    }
+
+    output[(b * L + t) * params.channels + c] = float(silu(sum));
+}
+
+// Depthwise Conv1d + SiLU — 4 channels per thread (75% fewer threads)
+kernel void depthwise_conv1d_silu_x4_f16(
+    device const float* input       [[buffer(0)]],
+    device const float* weight      [[buffer(1)]],
+    device const float* bias        [[buffer(2)]],
+    device float* output            [[buffer(3)]],
+    constant Conv1dParams& params  [[buffer(4)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int b = tid.x;
+    const int t = tid.y;
+    const int c0 = tid.z * 4;
+
+    if (b >= params.batch_size || t >= params.seq_len || c0 >= params.channels) return;
+
+    const int L = params.seq_len;
+    const int C = params.channels;
+    const int K = params.kernel_size;
+    const int base_out = (b * L + t) * C;
+
+    // Process 4 channels at once
+    float sum0 = float(bias[c0]);
+    float sum1 = (c0 + 1 < C) ? float(bias[c0 + 1]) : 0.0f;
+    float sum2 = (c0 + 2 < C) ? float(bias[c0 + 2]) : 0.0f;
+    float sum3 = (c0 + 3 < C) ? float(bias[c0 + 3]) : 0.0f;
+
+    for (int k = 0; k < K; k++) {
+        int src_t = t - k;
+        if (src_t >= 0) {
+            int base_in = (b * L + src_t) * C + c0;
+            sum0 += float(input[base_in])     * float(weight[c0 * K + k]);
+            if (c0 + 1 < C) sum1 += float(input[base_in + 1]) * float(weight[(c0 + 1) * K + k]);
+            if (c0 + 2 < C) sum2 += float(input[base_in + 2]) * float(weight[(c0 + 2) * K + k]);
+            if (c0 + 3 < C) sum3 += float(input[base_in + 3]) * float(weight[(c0 + 3) * K + k]);
+        }
+    }
+
+    output[base_out + c0] = float(silu(sum0));
+    if (c0 + 1 < C) output[base_out + c0 + 1] = float(silu(sum1));
+    if (c0 + 2 < C) output[base_out + c0 + 2] = float(silu(sum2));
+    if (c0 + 3 < C) output[base_out + c0 + 3] = float(silu(sum3));
+}
+
+// ============================================================================
+// Threadgroup-Parallel RMSNorm + SiLU Gate — FP16
+// mamba-ssm default: norm_before_gate=False → RMSNorm(y * SiLU(z))
+// ============================================================================
+struct NormGateParams {
+    int batch_size;
+    int seq_len;
+    int dim;
+    float eps;
+};
+
+constant int NORM_TG = 256;
+
+kernel void rmsnorm_silu_gate_tg_f16(
+    device const float* y_in        [[buffer(0)]],
+    device const float* z           [[buffer(1)]],
+    device const float* norm_weight [[buffer(2)]],
+    device float* output            [[buffer(3)]],
+    constant NormGateParams& params [[buffer(4)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]])
+{
+    const int bt = tg_pos.x;
+    const int B_L = params.batch_size * params.seq_len;
+    if (bt >= B_L) return;
+
+    const int dim = params.dim;
+    const int base = bt * dim;
+
+    // RMSNorm(y * SiLU(z)): compute RMS over gated values
+    float partial = 0.0f;
+    for (int i = lid; i < dim; i += NORM_TG) {
+        float gated = float(y_in[base + i]) * silu(float(z[base + i]));
+        partial += gated * gated;
+    }
+
+    // SIMD reduction within each simdgroup (no barriers)
+    partial += simd_shuffle_xor(partial, 16);
+    partial += simd_shuffle_xor(partial, 8);
+    partial += simd_shuffle_xor(partial, 4);
+    partial += simd_shuffle_xor(partial, 2);
+    partial += simd_shuffle_xor(partial, 1);
+
+    // Inter-simdgroup reduction via shared memory
+    threadgroup float shared[8];  // 256/32 = 8 simdgroups
+    if (simd_lid == 0) shared[simd_gid] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = 0.0f;
+    if (lid < 8) {
+        total = shared[lid];
+        total += simd_shuffle_xor(total, 4);
+        total += simd_shuffle_xor(total, 2);
+        total += simd_shuffle_xor(total, 1);
+        shared[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = 1.0f / sqrt(shared[0] / float(dim) + params.eps);
+
+    // output = (y * SiLU(z)) * inv_rms * weight
+    for (int i = lid; i < dim; i += NORM_TG) {
+        float gated = float(y_in[base + i]) * silu(float(z[base + i]));
+        output[base + i] = float(gated * inv_rms * float(norm_weight[i]));
+    }
+}
+
+// ============================================================================
+// Threadgroup-Parallel LayerNorm — FP16
+// ============================================================================
+struct LayerNormParams {
+    int count;
+    int dim;
+    float eps;
+};
+
+constant int LN_TG = 256;
+
+kernel void layernorm_tg_f16(
+    device const float* input       [[buffer(0)]],
+    device const float* weight      [[buffer(1)]],
+    device const float* bias_param  [[buffer(2)]],
+    device float* output            [[buffer(3)]],
+    constant LayerNormParams& params [[buffer(4)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]])
+{
+    const int vec = tg_pos.x;
+    if (vec >= params.count) return;
+
+    const int dim = params.dim;
+    const int base = vec * dim;
+
+    threadgroup float shared[8];  // 256/32 = 8 simdgroups
+
+    // Mean reduction
+    float psum = 0.0f;
+    for (int i = lid; i < dim; i += LN_TG)
+        psum += float(input[base + i]);
+
+    psum += simd_shuffle_xor(psum, 16);
+    psum += simd_shuffle_xor(psum, 8);
+    psum += simd_shuffle_xor(psum, 4);
+    psum += simd_shuffle_xor(psum, 2);
+    psum += simd_shuffle_xor(psum, 1);
+    if (simd_lid == 0) shared[simd_gid] = psum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid < 8) {
+        float v = shared[lid];
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        shared[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = shared[0] / float(dim);
+
+    // Variance reduction
+    float pvar = 0.0f;
+    for (int i = lid; i < dim; i += LN_TG) {
+        float d = float(input[base + i]) - mean;
+        pvar += d * d;
+    }
+
+    pvar += simd_shuffle_xor(pvar, 16);
+    pvar += simd_shuffle_xor(pvar, 8);
+    pvar += simd_shuffle_xor(pvar, 4);
+    pvar += simd_shuffle_xor(pvar, 2);
+    pvar += simd_shuffle_xor(pvar, 1);
+    if (simd_lid == 0) shared[simd_gid] = pvar;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid < 8) {
+        float v = shared[lid];
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        shared[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = 1.0f / sqrt(shared[0] / float(dim) + params.eps);
+
+    for (int i = lid; i < dim; i += LN_TG)
+        output[base + i] = float((float(input[base + i]) - mean) * inv_std *
+                                float(weight[i]) + float(bias_param[i]));
+}
+
+// ============================================================================
+// Fused Dual Gather + Weight — FP16
+// ============================================================================
+struct DualGatherParams {
+    int BT;
+    int N;
+    int K;
+    int D;
+};
+
+kernel void dual_gather_weight_f16(
+    device const float* src_a       [[buffer(0)]],
+    device const float* src_b       [[buffer(1)]],
+    device const float* gate        [[buffer(2)]],
+    device const int*  indices     [[buffer(3)]],
+    device float* out_a             [[buffer(4)]],
+    device float* out_b             [[buffer(5)]],
+    constant DualGatherParams& params [[buffer(6)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int bt = tid.x;
+    const int k  = tid.y;
+    if (bt >= params.BT || k >= params.K) return;
+
+    const int src_idx = indices[bt * params.K + k];
+    const float g = float(gate[bt * params.K + k]);
+    const int src_base = (bt * params.N + src_idx) * params.D;
+    const int dst_base = (bt * params.K + k) * params.D;
+
+    for (int d = 0; d < params.D; d++) {
+        out_a[dst_base + d] = float(float(src_a[src_base + d]) * g);
+        out_b[dst_base + d] = src_b[src_base + d];
+    }
+}
+
+// ============================================================================
+// Fused Softplus with Bias — FP16
+// ============================================================================
+struct SoftplusParams {
+    int count;
+    int nheads;
+};
+
+kernel void softplus_with_bias_f16(
+    device const float* dt_raw      [[buffer(0)]],
+    device const float* dt_bias     [[buffer(1)]],
+    device float* dt_out            [[buffer(2)]],
+    constant SoftplusParams& params [[buffer(3)]],
+    uint tid_flat [[thread_position_in_grid]])
+{
+    if (tid_flat >= (uint)params.count) return;
+    const int head = tid_flat % params.nheads;
+    float val = float(dt_raw[tid_flat]) + float(dt_bias[head]);
+    dt_out[tid_flat] = float(softplus(val));
+}
+
+// ============================================================================
+// ============================================================================
+// NEW iOS KERNELS — Matrix Multiply, Attention, Activations, Utilities
+// ============================================================================
+// ============================================================================
+
+// ============================================================================
+// Tiled Matrix Multiply — FP16
+// C[M, N] = A[M, K] @ B[K, N]    (B is pre-transposed from [N, K])
+// Each threadgroup computes a TILE_M x TILE_N block of C.
+// ============================================================================
+constant int TILE_M = 32;
+constant int TILE_N = 32;
+constant int TILE_K = 16;
+
+struct MatMulParams {
+    int M;       // rows of A / C
+    int N;       // cols of C / rows of B_T
+    int K;       // cols of A / cols of B_T
+    float alpha; // scale factor (1.0 for standard matmul)
+};
+
+kernel void matmul_f16(
+    device const float* A           [[buffer(0)]],   // [M, K] row-major
+    device const float* B_T         [[buffer(1)]],   // [N, K] row-major (transposed)
+    device float* C                 [[buffer(2)]],   // [M, N] row-major
+    constant MatMulParams& params  [[buffer(3)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tid_in_tg [[thread_position_in_threadgroup]])
+{
+    const int M = params.M;
+    const int N = params.N;
+    const int K = params.K;
+    const float alpha = params.alpha;
+
+    // Grid must be rounded up to TILE_M/N multiples for full threadgroups
+    const int row = (int)tg_pos.y * TILE_M + (int)tid_in_tg.y;
+    const int col = (int)tg_pos.x * TILE_N + (int)tid_in_tg.x;
+
+    threadgroup float A_tile[TILE_M][TILE_K];
+    threadgroup float B_tile[TILE_N][TILE_K];
+
+    float sum = 0.0f;
+
+    for (int k_start = 0; k_start < K; k_start += TILE_K) {
+        if (tid_in_tg.x < (uint)TILE_K) {
+            int a_k = k_start + (int)tid_in_tg.x;
+            A_tile[tid_in_tg.y][tid_in_tg.x] =
+                (row < M && a_k < K) ? A[row * K + a_k] : float(0);
+        }
+        if (tid_in_tg.y < (uint)TILE_K) {
+            int b_k = k_start + (int)tid_in_tg.y;
+            B_tile[tid_in_tg.x][tid_in_tg.y] =
+                (col < N && b_k < K) ? B_T[col * K + b_k] : float(0);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Safe to iterate full TILE_K since OOB loaded as 0
+        for (int kk = 0; kk < TILE_K; kk++) {
+            sum += float(A_tile[tid_in_tg.y][kk]) * float(B_tile[tid_in_tg.x][kk]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = float(sum * alpha);
+    }
+}
+
+// ============================================================================
+// Matrix Multiply with Bias — FP16
+// C[M, N] = A[M, K] @ B_T[N, K] + bias[N]
+// ============================================================================
+kernel void matmul_bias_f16(
+    device const float* A           [[buffer(0)]],
+    device const float* B_T         [[buffer(1)]],
+    device float* C                 [[buffer(2)]],
+    device const float* bias        [[buffer(3)]],
+    constant MatMulParams& params  [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tid_in_tg [[thread_position_in_threadgroup]])
+{
+    const int M = params.M;
+    const int N = params.N;
+    const int K = params.K;
+
+    const int row = (int)tg_pos.y * TILE_M + (int)tid_in_tg.y;
+    const int col = (int)tg_pos.x * TILE_N + (int)tid_in_tg.x;
+
+    threadgroup float A_tile[TILE_M][TILE_K];
+    threadgroup float B_tile[TILE_N][TILE_K];
+
+    float sum = 0.0f;
+
+    for (int k_start = 0; k_start < K; k_start += TILE_K) {
+        if (tid_in_tg.x < (uint)TILE_K) {
+            int a_k = k_start + (int)tid_in_tg.x;
+            A_tile[tid_in_tg.y][tid_in_tg.x] =
+                (row < M && a_k < K) ? A[row * K + a_k] : float(0);
+        }
+        if (tid_in_tg.y < (uint)TILE_K) {
+            int b_k = k_start + (int)tid_in_tg.y;
+            B_tile[tid_in_tg.x][tid_in_tg.y] =
+                (col < N && b_k < K) ? B_T[col * K + b_k] : float(0);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int kk = 0; kk < TILE_K; kk++) {
+            sum += float(A_tile[tid_in_tg.y][kk]) * float(B_tile[tid_in_tg.x][kk]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = float(sum + float(bias[col]));
+    }
+}
+
+// ============================================================================
+// Batched Scaled Dot-Product Attention — FP16
+// For each batch b in [0, B*heads):
+//   scores[b, i, j] = sum_k Q[b, i, k] * K[b, j, k] * scale
+//   attn[b, i, j] = softmax(scores[b, i, :])
+//   out[b, i, k] = sum_j attn[b, i, j] * V[b, j, k]
+//
+// Q, K, V: [B*heads, N, head_dim]
+// Output:  [B*heads, N, head_dim]
+// ============================================================================
+struct AttentionParams {
+    int batch;     // B * heads
+    int N;         // number of tokens
+    int head_dim;  // dimension per head
+    float scale;   // 1/sqrt(head_dim)
+};
+
+// Online Softmax Attention (single-pass, 2x fewer memory reads)
+// Each thread handles one (batch, query_pos) → produces head_dim outputs
+kernel void attention_fused_f16(
+    device const float* Q           [[buffer(0)]],   // [batch, N, head_dim]
+    device const float* K           [[buffer(1)]],   // [batch, N, head_dim]
+    device const float* V           [[buffer(2)]],   // [batch, N, head_dim]
+    device float* output            [[buffer(3)]],   // [batch, N, head_dim]
+    constant AttentionParams& params [[buffer(4)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    const int b = tid.x;
+    const int qi = tid.y;
+
+    if (b >= params.batch || qi >= params.N) return;
+
+    const int N = params.N;
+    const int hd = params.head_dim;
+    const float scale = params.scale;
+    const int q_base = (b * N + qi) * hd;
+
+    // Load Q vector into registers
+    float q_vec[64];
+    for (int d = 0; d < hd; d++) {
+        q_vec[d] = float(Q[q_base + d]);
+    }
+
+    // Online softmax: single pass over K and V simultaneously
+    float m = -1e30f;   // running max
+    float l = 0.0f;     // running sum of exp
+    float o[64];        // running output accumulator (unnormalized)
+    for (int d = 0; d < hd; d++) o[d] = 0.0f;
+
+    for (int kj = 0; kj < N; kj++) {
+        const int kv_base = (b * N + kj) * hd;
+
+        // Q·K dot product
+        float score = 0.0f;
+        for (int d = 0; d < hd; d++) {
+            score += q_vec[d] * float(K[kv_base + d]);
+        }
+        score *= scale;
+
+        // Online softmax update
+        float m_new = max(m, score);
+        float correction = exp(m - m_new);
+        float p = exp(score - m_new);
+
+        // Rescale running accumulator and add new V contribution
+        l = l * correction + p;
+        for (int d = 0; d < hd; d++) {
+            o[d] = o[d] * correction + float(V[kv_base + d]) * p;
+        }
+        m = m_new;
+    }
+
+    // Final normalization
+    const int out_base = (b * N + qi) * hd;
+    float inv_l = 1.0f / (l + 1e-8f);
+    for (int d = 0; d < hd; d++) {
+        output[out_base + d] = float(o[d] * inv_l);
+    }
+}
+
+// ============================================================================
+// Attention with K/V Shared Memory Tiling — FP16
+// Threadgroup cooperatively loads K and V into shared memory once,
+// then all queries in the threadgroup reuse the cached K/V.
+// Reduces global memory bandwidth by ~TG_SIZE× for K/V reads.
+// Grid: (batchHeads, ceil(N/TG), 1), TG: (1, TG, 1) where TG=min(N,64)
+// ============================================================================
+kernel void attention_kv_shared_f16(
+    device const float* Q           [[buffer(0)]],   // [batch, N, head_dim]
+    device const float* K           [[buffer(1)]],   // [batch, N, head_dim]
+    device const float* V           [[buffer(2)]],   // [batch, N, head_dim]
+    device float* output            [[buffer(3)]],   // [batch, N, head_dim]
+    constant AttentionParams& params [[buffer(4)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgSize [[threads_per_threadgroup]])
+{
+    const int b = gid.x;
+    const int qi = gid.y * tgSize.y + lid.y;  // query index
+
+    if (b >= params.batch || qi >= params.N) return;
+
+    const int N = params.N;
+    const int hd = params.head_dim;
+    const float scale = params.scale;
+    const int q_base = (b * N + qi) * hd;
+
+    // Load Q vector into registers
+    float q_vec[64];
+    for (int d = 0; d < hd; d++) {
+        q_vec[d] = float(Q[q_base + d]);
+    }
+
+    // Shared memory for K and V (max N=128, hd=32)
+    // Total: 128*32*2*2 = 16KB, well within 32KB limit
+    threadgroup float K_shared[128 * 32];
+    threadgroup float V_shared[128 * 32];
+
+    // Cooperative K/V loading: all threads in threadgroup load K and V
+    const int tg_threads = tgSize.y;
+    const int total_kv = N * hd;
+    const int kv_batch_base = b * N * hd;
+
+    for (int i = (int)lid.y; i < total_kv; i += tg_threads) {
+        K_shared[i] = K[kv_batch_base + i];
+        V_shared[i] = V[kv_batch_base + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Online softmax attention using shared K/V
+    float m = -1e30f;
+    float l = 0.0f;
+    float o[64];
+    for (int d = 0; d < hd; d++) o[d] = 0.0f;
+
+    for (int kj = 0; kj < N; kj++) {
+        const int kv_off = kj * hd;
+
+        // Q·K dot product (from shared memory)
+        float score = 0.0f;
+        for (int d = 0; d < hd; d++) {
+            score += q_vec[d] * float(K_shared[kv_off + d]);
+        }
+        score *= scale;
+
+        // Online softmax update
+        float m_new = max(m, score);
+        float correction = exp(m - m_new);
+        float p = exp(score - m_new);
+
+        l = l * correction + p;
+        for (int d = 0; d < hd; d++) {
+            o[d] = o[d] * correction + float(V_shared[kv_off + d]) * p;
+        }
+        m = m_new;
+    }
+
+    // Final normalization
+    const int out_base = (b * N + qi) * hd;
+    float inv_l = 1.0f / (l + 1e-8f);
+    for (int d = 0; d < hd; d++) {
+        output[out_base + d] = float(o[d] * inv_l);
+    }
+}
+
+// ============================================================================
+// GELU Activation — FP16
+// ============================================================================
+struct ElementWiseParams {
+    int count;  // total elements
+};
+
+kernel void gelu_f16(
+    device const float* input       [[buffer(0)]],
+    device float* output            [[buffer(1)]],
+    constant ElementWiseParams& params [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const uint count = (uint)params.count;
+    const uint base = tid * 4;
+    if (base >= count) return;
+    const uint end = min(base + 4, count);
+    for (uint i = base; i < end; i++)
+        output[i] = float(gelu_approx(float(input[i])));
+}
+
+// ============================================================================
+// SiLU Activation — FP16 (4 elements per thread)
+// ============================================================================
+kernel void silu_f16(
+    device const float* input       [[buffer(0)]],
+    device float* output            [[buffer(1)]],
+    constant ElementWiseParams& params [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const uint count = (uint)params.count;
+    const uint base = tid * 4;
+    if (base >= count) return;
+    const uint end = min(base + 4, count);
+    for (uint i = base; i < end; i++)
+        output[i] = float(silu(float(input[i])));
+}
+
+// ============================================================================
+// Sigmoid Activation — FP16 (4 elements per thread)
+// ============================================================================
+kernel void sigmoid_f16(
+    device const float* input       [[buffer(0)]],
+    device float* output            [[buffer(1)]],
+    constant ElementWiseParams& params [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const uint count = (uint)params.count;
+    const uint base = tid * 4;
+    if (base >= count) return;
+    const uint end = min(base + 4, count);
+    for (uint i = base; i < end; i++) {
+        float x = float(input[i]);
+        output[i] = float(1.0f / (1.0f + exp(-x)));
+    }
+}
+
+// ============================================================================
+// Element-wise Add — FP16 (4 elements per thread)
+// out = a + b
+// ============================================================================
+kernel void element_add_f16(
+    device const float* a           [[buffer(0)]],
+    device const float* b           [[buffer(1)]],
+    device float* output            [[buffer(2)]],
+    constant ElementWiseParams& params [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const uint count = (uint)params.count;
+    const uint base = tid * 4;
+    if (base >= count) return;
+    const uint end = min(base + 4, count);
+    for (uint i = base; i < end; i++)
+        output[i] = float(float(a[i]) + float(b[i]));
+}
+
+// ============================================================================
+// Element-wise Add (in-place) — FP16 (4 elements per thread)
+// a += b
+// ============================================================================
+kernel void element_add_inplace_f16(
+    device float* a                 [[buffer(0)]],
+    device const float* b           [[buffer(1)]],
+    constant ElementWiseParams& params [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const uint count = (uint)params.count;
+    const uint base = tid * 4;
+    if (base >= count) return;
+    const uint end = min(base + 4, count);
+    for (uint i = base; i < end; i++)
+        a[i] = float(float(a[i]) + float(b[i]));
+}
+
+// ============================================================================
+// Element-wise Multiply — FP16 (4 elements per thread)
+// out = a * b
+// ============================================================================
+kernel void element_mul_f16(
+    device const float* a           [[buffer(0)]],
+    device const float* b           [[buffer(1)]],
+    device float* output            [[buffer(2)]],
+    constant ElementWiseParams& params [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const uint count = (uint)params.count;
+    const uint base = tid * 4;
+    if (base >= count) return;
+    const uint end = min(base + 4, count);
+    for (uint i = base; i < end; i++)
+        output[i] = float(float(a[i]) * float(b[i]));
+}
+
+// ============================================================================
+// Row-wise Softmax — FP16
+// For tensor of shape [num_rows, row_len]
+// Each thread handles one row.
+// ============================================================================
+struct SoftmaxParams {
+    int num_rows;
+    int row_len;
+};
+
+kernel void softmax_f16(
+    device const float* input       [[buffer(0)]],
+    device float* output            [[buffer(1)]],
+    constant SoftmaxParams& params [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= (uint)params.num_rows) return;
+
+    const int base = tid * params.row_len;
+    const int len = params.row_len;
+
+    // Find max
+    float max_val = float(input[base]);
+    for (int i = 1; i < len; i++) {
+        float v = float(input[base + i]);
+        if (v > max_val) max_val = v;
+    }
+
+    // Exp and sum
+    float sum = 0.0f;
+    for (int i = 0; i < len; i++) {
+        float e = exp(float(input[base + i]) - max_val);
+        output[base + i] = float(e);
+        sum += e;
+    }
+
+    // Normalize
+    float inv_sum = 1.0f / (sum + 1e-8f);
+    for (int i = 0; i < len; i++) {
+        output[base + i] = float(float(output[base + i]) * inv_sum);
+    }
+}
+
+// ============================================================================
+// Mean Pooling — FP16
+// Reduces [B, N, D] → [B, D] by averaging over N dimension.
+// Each thread handles one (b, d) pair.
+// ============================================================================
+struct MeanPoolParams {
+    int B;
+    int N;
+    int D;
+};
+
+kernel void mean_pool_f16(
+    device const float* input       [[buffer(0)]],   // [B, N, D]
+    device float* output            [[buffer(1)]],   // [B, D]
+    constant MeanPoolParams& params [[buffer(2)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    const int b = tid.x;
+    const int d = tid.y;
+    if (b >= params.B || d >= params.D) return;
+
+    const int N = params.N;
+    float sum = 0.0f;
+    for (int n = 0; n < N; n++) {
+        sum += float(input[(b * N + n) * params.D + d]);
+    }
+    output[b * params.D + d] = float(sum / float(N));
+}
+
+// ============================================================================
+// Conv2d Patch Embedding — FP16
+// Extracts non-overlapping patches and projects via matmul.
+// input: [B, 3, 224, 224] → output: [B, 196, dim]
+// weight: [dim, 3*16*16] = [dim, 768] (pre-reshaped)
+// bias: [dim]
+//
+// Each thread computes output[b, patch, d] = dot(patch_pixels, weight[d]) + bias[d]
+// ============================================================================
+struct PatchEmbedParams {
+    int B;
+    int H;          // 224
+    int W;          // 224
+    int C;          // 3
+    int patch_size; // 16
+    int grid_h;     // 14
+    int grid_w;     // 14
+    int dim;        // 256
+};
+
+kernel void patch_embed_f16(
+    device const float* input       [[buffer(0)]],   // [B, C, H, W]
+    device const float* weight      [[buffer(1)]],   // [dim, C*P*P] (transposed for dot)
+    device const float* bias        [[buffer(2)]],   // [dim]
+    device float* output            [[buffer(3)]],   // [B, num_patches, dim]
+    constant PatchEmbedParams& params [[buffer(4)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int b     = tid.x;
+    const int patch = tid.y;
+    const int d     = tid.z;
+
+    if (b >= params.B || patch >= params.grid_h * params.grid_w || d >= params.dim)
+        return;
+
+    const int py = patch / params.grid_w;
+    const int px = patch % params.grid_w;
+    const int y0 = py * params.patch_size;
+    const int x0 = px * params.patch_size;
+
+    const int P = params.patch_size;
+    const int pixel_dim = params.C * P * P;  // 768
+
+    float sum = float(bias[d]);
+
+    // dot(patch_pixels, weight[d])
+    int w_idx = d * pixel_dim;
+    for (int c = 0; c < params.C; c++) {
+        for (int ky = 0; ky < P; ky++) {
+            for (int kx = 0; kx < P; kx++) {
+                int iy = y0 + ky;
+                int ix = x0 + kx;
+                float pixel = float(input[((b * params.C + c) * params.H + iy) * params.W + ix]);
+                sum += pixel * float(weight[w_idx]);
+                w_idx++;
+            }
+        }
+    }
+
+    output[(b * params.grid_h * params.grid_w + patch) * params.dim + d] = float(sum);
+}
+
+// ============================================================================
+// TopK Selection — finds top K indices from gate values
+// gate: [B, N]  → top_indices: [B, K] (sorted), top_values: [B, K]
+// Uses simple selection sort (N is small ≤ 196)
+// ============================================================================
+struct TopKParams {
+    int B;
+    int N;
+    int K;
+};
+
+kernel void topk_f16(
+    device const float* gate        [[buffer(0)]],   // [B, N]
+    device int* top_indices        [[buffer(1)]],   // [B, K]
+    device float* top_values        [[buffer(2)]],   // [B, K]
+    constant TopKParams& params    [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const int b = tid;
+    if (b >= params.B) return;
+
+    const int N = params.N;
+    const int K = params.K;
+    const int base = b * N;
+
+    // Copy gate values to find top-K
+    // Use partial selection: find K largest values
+    // Simple approach: maintain sorted list of K best
+    int indices[256];   // max N = 196
+    float values[256];
+
+    for (int i = 0; i < N; i++) {
+        values[i] = float(gate[base + i]);
+        indices[i] = i;
+    }
+
+    // Partial sort: bring top K to front
+    for (int i = 0; i < K; i++) {
+        int best = i;
+        for (int j = i + 1; j < N; j++) {
+            if (values[j] > values[best]) best = j;
+        }
+        // Swap
+        float tmp_v = values[i]; values[i] = values[best]; values[best] = tmp_v;
+        int tmp_i = indices[i]; indices[i] = indices[best]; indices[best] = tmp_i;
+    }
+
+    // Sort the top-K indices (ascending for spatial consistency)
+    for (int i = 0; i < K - 1; i++) {
+        for (int j = i + 1; j < K; j++) {
+            if (indices[j] < indices[i]) {
+                float tmp_v = values[i]; values[i] = values[j]; values[j] = tmp_v;
+                int tmp_i = indices[i]; indices[i] = indices[j]; indices[j] = tmp_i;
+            }
+        }
+    }
+
+    // Write output
+    const int out_base = b * K;
+    for (int i = 0; i < K; i++) {
+        top_indices[out_base + i] = indices[i];
+        top_values[out_base + i] = float(values[i]);
+    }
+}
+
+// ============================================================================
+// Gather + Weight — FP16
+// Gathers tokens by index and applies gate weight.
+// src: [B, N, D], indices: [B, K], gate: [B, K] → out: [B, K, D]
+// ============================================================================
+struct GatherParams {
+    int B;
+    int N;
+    int K;
+    int D;
+};
+
+kernel void gather_weight_f16(
+    device const float* src         [[buffer(0)]],   // [B, N, D]
+    device const int*  indices     [[buffer(1)]],   // [B, K]
+    device const float* gate        [[buffer(2)]],   // [B, K]
+    device float* output            [[buffer(3)]],   // [B, K, D]
+    constant GatherParams& params  [[buffer(4)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    const int b = tid.x;
+    const int k = tid.y;
+    if (b >= params.B || k >= params.K) return;
+
+    const int src_idx = indices[b * params.K + k];
+    const float g = float(gate[b * params.K + k]);
+    const int src_base = (b * params.N + src_idx) * params.D;
+    const int dst_base = (b * params.K + k) * params.D;
+
+    for (int d = 0; d < params.D; d++) {
+        output[dst_base + d] = float(float(src[src_base + d]) * g);
+    }
+}
+
+// ============================================================================
+// Fused TopK + Gather+Weight — FP16
+// Combines topk_f16 and gather_weight_f16 into a single kernel.
+// gate: [B, N], src: [B, N, D] → output: [B, K, D]
+// Each thread handles one batch: does partial sort, then gathers with weight.
+// Eliminates intermediate indices/values buffers.
+// ============================================================================
+struct TopKGatherParams {
+    int B;
+    int N;
+    int K;
+    int D;
+};
+
+kernel void topk_gather_f16(
+    device const float* gate        [[buffer(0)]],   // [B, N]
+    device const float* src         [[buffer(1)]],   // [B, N, D]
+    device float* output            [[buffer(2)]],   // [B, K, D]
+    constant TopKGatherParams& params [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    const int b = tid;
+    if (b >= params.B) return;
+
+    const int N = params.N;
+    const int K = params.K;
+    const int D = params.D;
+    const int gate_base = b * N;
+
+    // Step 1: Copy gate values to registers for sorting
+    int indices[256];   // max N = 196
+    float values[256];
+
+    for (int i = 0; i < N; i++) {
+        values[i] = float(gate[gate_base + i]);
+        indices[i] = i;
+    }
+
+    // Step 2: Partial sort — bring top K to front
+    for (int i = 0; i < K; i++) {
+        int best = i;
+        for (int j = i + 1; j < N; j++) {
+            if (values[j] > values[best]) best = j;
+        }
+        float tmp_v = values[i]; values[i] = values[best]; values[best] = tmp_v;
+        int tmp_i = indices[i]; indices[i] = indices[best]; indices[best] = tmp_i;
+    }
+
+    // Step 3: Sort top-K by index (ascending for spatial consistency)
+    for (int i = 0; i < K - 1; i++) {
+        for (int j = i + 1; j < K; j++) {
+            if (indices[j] < indices[i]) {
+                float tmp_v = values[i]; values[i] = values[j]; values[j] = tmp_v;
+                int tmp_i = indices[i]; indices[i] = indices[j]; indices[j] = tmp_i;
+            }
+        }
+    }
+
+    // Step 4: Gather + weight — directly write to output
+    const int src_batch_base = b * N * D;
+    const int out_batch_base = b * K * D;
+
+    for (int k = 0; k < K; k++) {
+        const int src_base = src_batch_base + indices[k] * D;
+        const int dst_base = out_batch_base + k * D;
+        const float g = values[k];
+
+        for (int d = 0; d < D; d++) {
+            output[dst_base + d] = float(float(src[src_base + d]) * g);
+        }
+    }
+}
+
+// ============================================================================
+// Concatenation along last dim — FP16
+// Concatenates 3 tensors: [B, N, D] + [B, N, D] + [B, N, D] → [B, N, 3D]
+// Used for change detection: (h_sel, h_prev, h_sel - h_prev)
+// ============================================================================
+struct ConcatDeltaParams {
+    int B;
+    int N;
+    int D;
+};
+
+kernel void concat_delta_f16(
+    device const float* a           [[buffer(0)]],   // [B, N, D]
+    device const float* b           [[buffer(1)]],   // [B, N, D] (prev)
+    device float* output            [[buffer(2)]],   // [B, N, 3*D]
+    constant ConcatDeltaParams& params [[buffer(3)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    const int bn = tid.x;  // b * N + n
+    const int d  = tid.y;
+    if (bn >= params.B * params.N || d >= params.D) return;
+
+    float a_val = float(a[bn * params.D + d]);
+    float b_val = float(b[bn * params.D + d]);
+
+    int out_base = bn * params.D * 3;
+    output[out_base + d]              = float(a_val);
+    output[out_base + params.D + d]   = float(b_val);
+    output[out_base + 2*params.D + d] = float(a_val - b_val);
+}
+
+// ============================================================================
+// Scale + Add Positional Embedding — FP16
+// out[b, n, d] = input[b, n, d] + pos_embed[n, d]
+// ============================================================================
+struct PosEmbedParams {
+    int B;
+    int N;
+    int D;
+};
+
+kernel void add_pos_embed_f16(
+    device float* data              [[buffer(0)]],   // [B, N, D] in-place
+    device const float* pos_embed   [[buffer(1)]],   // [1, N, D] or [N, D]
+    constant PosEmbedParams& params [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int b = tid.x;
+    const int n = tid.y;
+    const int d = tid.z;
+    if (b >= params.B || n >= params.N || d >= params.D) return;
+
+    int idx = (b * params.N + n) * params.D + d;
+    int pe_idx = n * params.D + d;
+    data[idx] = float(float(data[idx]) + float(pos_embed[pe_idx]));
+}
+
+// ============================================================================
+// Temporal PE addition with expand — FP16
+// tokens[B, S, K, D] += pe[S, D].unsqueeze(0).unsqueeze(2)
+// ============================================================================
+struct TemporalPEParams {
+    int B;
+    int S;
+    int K;
+    int D;
+};
+
+kernel void add_temporal_pe_f16(
+    device float* data              [[buffer(0)]],   // [B, S, K, D]
+    device const float* pe          [[buffer(1)]],   // [S, D]
+    constant TemporalPEParams& params [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int bsk = tid.x;  // combined b*S*K index
+    const int d   = tid.y;
+    const int total_bsk = params.B * params.S * params.K;
+    if (bsk >= total_bsk || d >= params.D) return;
+
+    int s = (bsk / params.K) % params.S;
+    data[bsk * params.D + d] = float(float(data[bsk * params.D + d]) +
+                                    float(pe[s * params.D + d]));
+}
+
+// ============================================================================
+// Sigmoid threshold → bool mask — FP16
+// out[i] = (sigmoid(input[i]) > 0.5) ? 1 : 0
+// ============================================================================
+kernel void sigmoid_threshold_f16(
+    device const float* input       [[buffer(0)]],
+    device int* output             [[buffer(1)]],   // 0 or 1
+    constant ElementWiseParams& params [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= (uint)params.count) return;
+    float x = float(input[tid]);
+    float s = 1.0f / (1.0f + exp(-x));
+    output[tid] = (s > 0.5f) ? 1 : 0;
+}
+
+// ============================================================================
+// Weighted sum with gate (for temporal compression)
+// h_grouped: [B*N, S, F, D], g_grouped: [B*N, S, F, 1]
+// out: [B*N, S, D] = sum(g * h, dim=F) / (sum(g, dim=F) + eps)
+// ============================================================================
+struct WeightedSumParams {
+    int BN;     // B * N
+    int S;      // slots
+    int F;      // frames per slot
+    int D;      // dim
+};
+
+kernel void weighted_sum_f16(
+    device const float* h           [[buffer(0)]],   // [BN, S, F, D]
+    device const float* g           [[buffer(1)]],   // [BN, S, F]
+    device float* output            [[buffer(2)]],   // [BN, S, D]
+    constant WeightedSumParams& params [[buffer(3)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int bn = tid.x;
+    const int s  = tid.y;
+    const int d  = tid.z;
+    if (bn >= params.BN || s >= params.S || d >= params.D) return;
+
+    float weighted_sum = 0.0f;
+    float gate_sum = 0.0f;
+
+    for (int f = 0; f < params.F; f++) {
+        float gv = float(g[((bn * params.S + s) * params.F + f)]);
+        float hv = float(h[((bn * params.S + s) * params.F + f) * params.D + d]);
+        weighted_sum += gv * hv;
+        gate_sum += gv;
+    }
+
+    output[(bn * params.S + s) * params.D + d] = float(weighted_sum / (gate_sum + 1e-8f));
+}
+
+// ============================================================================
+// Fused Permute [B,T,N,D]→[B*N,T,D] + LayerNorm — FP16
+// Reads from [B,T,N,D] layout, applies LayerNorm, writes [B*N,T,D].
+// Eliminates separate permute dispatch + intermediate buffer.
+// Grid: (B*N*T * 256, 1, 1), TG: (256, 1, 1)
+// ============================================================================
+struct FusedPermuteNormParams {
+    int B;       // batch
+    int T;       // temporal (30)
+    int N;       // spatial (60)
+    int D;       // dim (256)
+    float eps;
+};
+
+kernel void fused_permute_layernorm_f16(
+    device const float* input       [[buffer(0)]],   // [B, T, N, D]
+    device const float* weight      [[buffer(1)]],   // [D]
+    device const float* bias_param  [[buffer(2)]],   // [D]
+    device float* output            [[buffer(3)]],   // [B*N, T, D]
+    constant FusedPermuteNormParams& params [[buffer(4)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]])
+{
+    // Output row index in [B*N, T, D] layout
+    const int vec = tg_pos.x;
+    const int total_rows = params.B * params.N * params.T;
+    if (vec >= total_rows) return;
+
+    const int dim = params.D;
+    const int N = params.N;
+    const int T = params.T;
+
+    // Decompose output row: vec = bn * T + t, where bn = b*N + n
+    const int bn = vec / T;
+    const int t = vec % T;
+    const int b = bn / N;
+    const int n = bn % N;
+
+    // Input base in [B, T, N, D] layout
+    const int in_base = ((b * T + t) * N + n) * dim;
+    // Output base in [B*N, T, D] layout
+    const int out_base = vec * dim;
+
+    threadgroup float shared[8];
+
+    // Mean reduction
+    float psum = 0.0f;
+    for (int i = lid; i < dim; i += LN_TG)
+        psum += float(input[in_base + i]);
+
+    psum += simd_shuffle_xor(psum, 16);
+    psum += simd_shuffle_xor(psum, 8);
+    psum += simd_shuffle_xor(psum, 4);
+    psum += simd_shuffle_xor(psum, 2);
+    psum += simd_shuffle_xor(psum, 1);
+    if (simd_lid == 0) shared[simd_gid] = psum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid < 8) {
+        float v = shared[lid];
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        shared[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = shared[0] / float(dim);
+
+    // Variance reduction
+    float pvar = 0.0f;
+    for (int i = lid; i < dim; i += LN_TG) {
+        float d = float(input[in_base + i]) - mean;
+        pvar += d * d;
+    }
+
+    pvar += simd_shuffle_xor(pvar, 16);
+    pvar += simd_shuffle_xor(pvar, 8);
+    pvar += simd_shuffle_xor(pvar, 4);
+    pvar += simd_shuffle_xor(pvar, 2);
+    pvar += simd_shuffle_xor(pvar, 1);
+    if (simd_lid == 0) shared[simd_gid] = pvar;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid < 8) {
+        float v = shared[lid];
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        shared[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = 1.0f / sqrt(shared[0] / float(dim) + params.eps);
+
+    for (int i = lid; i < dim; i += LN_TG)
+        output[out_base + i] = float((float(input[in_base + i]) - mean) * inv_std *
+                                    float(weight[i]) + float(bias_param[i]));
+}
+
+// ============================================================================
+// Fused Weighted Sum + Permute [B*N,S,D]→[B,S,N,D] — FP16
+// Computes weighted sum and writes directly in [B,S,N,D] layout.
+// Eliminates separate permute dispatch + intermediate buffer.
+// Grid: (BN, S, D), TG: (1, 1, min(D,64))
+// ============================================================================
+struct FusedWeightedSumPermuteParams {
+    int B;       // batch (1)
+    int N;       // spatial (60)
+    int S;       // slots (6)
+    int F;       // frames per slot (5)
+    int D;       // dim (256)
+};
+
+kernel void fused_weighted_sum_permute_f16(
+    device const float* h           [[buffer(0)]],   // [B*N, S, F, D]
+    device const float* g           [[buffer(1)]],   // [B*N, S, F]
+    device float* output            [[buffer(2)]],   // [B, S, N, D]
+    constant FusedWeightedSumPermuteParams& params [[buffer(3)]],
+    uint3 tid [[thread_position_in_grid]])
+{
+    const int bn = tid.x;
+    const int s  = tid.y;
+    const int d  = tid.z;
+    const int BN = params.B * params.N;
+    if (bn >= BN || s >= params.S || d >= params.D) return;
+
+    float weighted_sum = 0.0f;
+    float gate_sum = 0.0f;
+
+    for (int f = 0; f < params.F; f++) {
+        float gv = float(g[((bn * params.S + s) * params.F + f)]);
+        float hv = float(h[((bn * params.S + s) * params.F + f) * params.D + d]);
+        weighted_sum += gv * hv;
+        gate_sum += gv;
+    }
+
+    // Output in [B, S, N, D] layout instead of [B*N, S, D]
+    const int b = bn / params.N;
+    const int n = bn % params.N;
+    const int out_idx = ((b * params.S + s) * params.N + n) * params.D + d;
+    output[out_idx] = float(weighted_sum / (gate_sum + 1e-8f));
+}
+
+// ============================================================================
+// QKV Split: [B, N, 3*dim] → Q[B*H, N, dh], K[B*H, N, dh], V[B*H, N, dh]
+// Replaces CPU nested loops for transformer attention.
+// ============================================================================
+struct QKVSplitParams {
+    int B;
+    int N;
+    int heads;
+    int headDim;
+};
+
+kernel void qkv_split_f16(
+    device const float* qkv         [[buffer(0)]],   // [B, N, 3*dim]
+    device float* Q                 [[buffer(1)]],   // [B*H, N, dh]
+    device float* K                 [[buffer(2)]],   // [B*H, N, dh]
+    device float* V                 [[buffer(3)]],   // [B*H, N, dh]
+    constant QKVSplitParams& p     [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const int bh = gid.x;   // B * heads
+    const int n  = gid.y;   // N
+    const int d  = gid.z;   // headDim
+
+    if (bh >= p.B * p.heads || n >= p.N || d >= p.headDim) return;
+
+    const int b = bh / p.heads;
+    const int h = bh % p.heads;
+    const int dim = p.heads * p.headDim;
+
+    const int srcIdx = (b * p.N + n) * (dim * 3);
+    const int dstIdx = (bh * p.N + n) * p.headDim + d;
+
+    Q[dstIdx] = qkv[srcIdx + h * p.headDim + d];
+    K[dstIdx] = qkv[srcIdx + dim + h * p.headDim + d];
+    V[dstIdx] = qkv[srcIdx + 2 * dim + h * p.headDim + d];
+}
+
+// ============================================================================
+// Attention Output Reorder: [B*H, N, dh] → [B, N, dim]
+// ============================================================================
+kernel void attn_reorder_f16(
+    device const float* src         [[buffer(0)]],   // [B*H, N, dh]
+    device float* dst               [[buffer(1)]],   // [B, N, dim]
+    constant QKVSplitParams& p     [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const int bh = gid.x;
+    const int n  = gid.y;
+    const int d  = gid.z;
+
+    if (bh >= p.B * p.heads || n >= p.N || d >= p.headDim) return;
+
+    const int b = bh / p.heads;
+    const int h = bh % p.heads;
+    const int dim = p.heads * p.headDim;
+
+    const int srcIdx = (bh * p.N + n) * p.headDim + d;
+    const int dstIdx = (b * p.N + n) * dim + h * p.headDim + d;
+
+    dst[dstIdx] = src[srcIdx];
+}
+
+// ============================================================================
+// Permute [B, T, N, D] → [B*N, T, D]
+// ============================================================================
+struct PermuteParams {
+    int B;
+    int T;
+    int N;
+    int D;
+};
+
+kernel void permute_btnd_bntd_f16(
+    device const float* src         [[buffer(0)]],
+    device float* dst               [[buffer(1)]],
+    constant PermuteParams& p      [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const int bn = gid.x;
+    const int t  = gid.y;
+    const int d  = gid.z;
+
+    if (bn >= p.B * p.N || t >= p.T || d >= p.D) return;
+
+    const int b = bn / p.N;
+    const int n = bn % p.N;
+
+    const int srcIdx = ((b * p.T + t) * p.N + n) * p.D + d;
+    const int dstIdx = ((b * p.N + n) * p.T + t) * p.D + d;
+
+    dst[dstIdx] = src[srcIdx];
+}
+
+// ============================================================================
+// Permute [B*N, S, D] → [B, S, N, D]
+// Reuses PermuteParams: T field = S
+// ============================================================================
+kernel void permute_bnsd_bsnd_f16(
+    device const float* src         [[buffer(0)]],
+    device float* dst               [[buffer(1)]],
+    constant PermuteParams& p      [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const int bs = gid.x;
+    const int n  = gid.y;
+    const int d  = gid.z;
+
+    if (bs >= p.B * p.T || n >= p.N || d >= p.D) return;
+
+    const int b = bs / p.T;
+    const int s = bs % p.T;
+
+    const int srcIdx = ((b * p.N + n) * p.T + s) * p.D + d;
+    const int dstIdx = ((b * p.T + s) * p.N + n) * p.D + d;
+
+    dst[dstIdx] = src[srcIdx];
+}
+
+// ============================================================================
+// Append 2D Coordinates: [B, N, D] → [B, N, D+2]
+// Appends (col+0.5)/gridSize and (row+0.5)/gridSize for each patch.
+// ============================================================================
+struct AppendCoordsParams {
+    int B;
+    int N;
+    int D;
+    int gridSize;
+};
+
+kernel void append_coords_f16(
+    device const float* src         [[buffer(0)]],   // [B, N, D]
+    device float* dst               [[buffer(1)]],   // [B, N, D+2]
+    constant AppendCoordsParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const int b  = gid.x;
+    const int n  = gid.y;
+    const int d  = gid.z;
+
+    if (b >= p.B || n >= p.N || d >= p.D + 2) return;
+
+    const int dstIdx = (b * p.N + n) * (p.D + 2) + d;
+
+    if (d < p.D) {
+        dst[dstIdx] = src[(b * p.N + n) * p.D + d];
+    } else if (d == p.D) {
+        int col = n % p.gridSize;
+        dst[dstIdx] = float((float(col) + 0.5f) / float(p.gridSize));
+    } else {
+        int row = n / p.gridSize;
+        dst[dstIdx] = float((float(row) + 0.5f) / float(p.gridSize));
+    }
+}
+
+// ============================================================================
+// Split Last Dimension 3-Way — FP16
+// Splits interleaved [BL, D_total] into 3 contiguous tensors.
+// CRITICAL FIX: Tensor.slice() cannot split along the last dimension.
+// ============================================================================
+struct SplitParams {
+    int BL;
+    int D_total;
+    int D1;
+    int D2;
+    int D3;
+};
+
+kernel void split_3way_f16(
+    device const float* input       [[buffer(0)]],
+    device float* out1              [[buffer(1)]],
+    device float* out2              [[buffer(2)]],
+    device float* out3              [[buffer(3)]],
+    constant SplitParams& params   [[buffer(4)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    const int col = tid.x;
+    const int row = tid.y;
+    if (row >= params.BL || col >= params.D_total) return;
+
+    const float val = input[row * params.D_total + col];
+
+    if (col < params.D1) {
+        out1[row * params.D1 + col] = val;
+    } else if (col < params.D1 + params.D2) {
+        out2[row * params.D2 + (col - params.D1)] = val;
+    } else {
+        out3[row * params.D3 + (col - params.D1 - params.D2)] = val;
+    }
+}
+
+// ============================================================================
+// Im2Col: Extract non-overlapping patches into contiguous rows for matmul.
+// Input [B, C, H, W] → Output [B * gridH * gridW, C * kH * kW]
+// Each thread copies one row (kW pixels) using vectorized float4 loads.
+// ============================================================================
+
+struct Im2ColParams {
+    int B;
+    int C;        // 3
+    int H;        // 224
+    int W;        // 224
+    int kH;       // 16
+    int kW;       // 16
+    int strideH;  // 16
+    int strideW;  // 16
+    int gridH;    // 14
+    int gridW;    // 14
+};
+
+kernel void im2col_stride_f16(
+    device const float* input   [[buffer(0)]],   // [B, C, H, W]
+    device float* output        [[buffer(1)]],   // [B * gridH * gridW, C * kH * kW]
+    constant Im2ColParams& p   [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    // gid.x = batch, gid.y = patch index, gid.z = channel*kH row index
+    const int b = gid.x;
+    const int patchIdx = gid.y;
+    const int ckRow = gid.z;   // c * kH + ky
+
+    const int numPatches = p.gridH * p.gridW;
+    const int ckTotal = p.C * p.kH;
+    if (b >= p.B || patchIdx >= numPatches || ckRow >= ckTotal) return;
+
+    const int py = patchIdx / p.gridW;
+    const int px = patchIdx % p.gridW;
+    const int c  = ckRow / p.kH;
+    const int ky = ckRow % p.kH;
+
+    const int inH = py * p.strideH + ky;
+    const int inW = px * p.strideW;
+
+    const int colSize = p.C * p.kH * p.kW;
+    const int outRow = b * numPatches + patchIdx;
+    const int outColBase = ckRow * p.kW;
+
+    const int inBase  = ((b * p.C + c) * p.H + inH) * p.W + inW;
+    const int outBase = outRow * colSize + outColBase;
+
+    // Copy kW pixels using vectorized float4 loads (kW must be multiple of 4)
+    for (int kx = 0; kx < p.kW; kx += 4) {
+        float4 val = *(device const float4*)(input + inBase + kx);
+        *(device float4*)(output + outBase + kx) = val;
+    }
+}
+
+// ============================================================================
+// Broadcast Bias Add: output[i] += bias[i % cols]
+// Processes 4 elements per thread for vectorized throughput.
+// ============================================================================
+
+kernel void add_bias_broadcast_f16(
+    device float* output       [[buffer(0)]],   // [M, N] — in-place
+    device const float* bias   [[buffer(1)]],   // [N]
+    constant int& count       [[buffer(2)]],   // M * N
+    constant int& cols        [[buffer(3)]],   // N
+    uint tid [[thread_position_in_grid]])
+{
+    const int base = tid * 4;
+    if (base >= count) return;
+
+    for (int i = 0; i < 4 && (base + i) < count; i++) {
+        int idx = base + i;
+        int col = idx % cols;
+        output[idx] += bias[col];
+    }
+}
+
+// ============================================================================
+// Fused Gate Projection with Coords + Sigmoid — FP16
+// Replaces: append_coords + gateProj (Linear[1, D+2]) + sigmoid
+// Input: h[B, N, D], weight[D+2], bias[1] → output[B, N] = sigmoid(dot + coords)
+// Each thread computes one gate value for (b, n).
+// ============================================================================
+struct FusedGateParams {
+    int B;
+    int N;
+    int D;
+    int gridSize;
+};
+
+kernel void fused_gate_coords_sigmoid_f16(
+    device const float* h           [[buffer(0)]],   // [B, N, D]
+    device const float* weight      [[buffer(1)]],   // [D+2]
+    device const float* bias        [[buffer(2)]],   // [1]
+    device float* output            [[buffer(3)]],   // [B, N]
+    constant FusedGateParams& p    [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const int b = gid.x;
+    const int n = gid.y;
+    if (b >= p.B || n >= p.N) return;
+
+    const int D = p.D;
+    const int base = (b * p.N + n) * D;
+
+    // Dot product: h[b,n,:] · weight[:D]
+    float sum = 0.0f;
+    for (int d = 0; d < D; d += 4) {
+        sum += float(h[base + d])     * float(weight[d]);
+        sum += float(h[base + d + 1]) * float(weight[d + 1]);
+        sum += float(h[base + d + 2]) * float(weight[d + 2]);
+        sum += float(h[base + d + 3]) * float(weight[d + 3]);
+    }
+
+    // Grid coordinate contributions (matches append_coords_f16)
+    int col = n % p.gridSize;
+    int row = n / p.gridSize;
+    float coord_x = (float(col) + 0.5f) / float(p.gridSize);
+    float coord_y = (float(row) + 0.5f) / float(p.gridSize);
+    sum += coord_x * float(weight[D]);
+    sum += coord_y * float(weight[D + 1]);
+
+    // Bias + sigmoid
+    sum += float(bias[0]);
+    output[b * p.N + n] = float(1.0f / (1.0f + exp(-sum)));
+}
+
+// ============================================================================
+// Fused Linear (outDim=1) + Sigmoid — FP16
+// Replaces: gateProj (Linear[1, D]) + sigmoid for small projections.
+// Input: h[rows, D], weight[D], bias[1] → output[rows] = sigmoid(dot + bias)
+// ============================================================================
+struct FusedLinear1Params {
+    int rows;
+    int D;
+};
+
+kernel void fused_linear1_sigmoid_f16(
+    device const float* h           [[buffer(0)]],   // [rows, D]
+    device const float* weight      [[buffer(1)]],   // [D]
+    device const float* bias        [[buffer(2)]],   // [1]
+    device float* output            [[buffer(3)]],   // [rows]
+    constant FusedLinear1Params& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= uint(p.rows)) return;
+
+    const int D = p.D;
+    const int base = gid * D;
+
+    float sum = float(bias[0]);
+    for (int d = 0; d < D; d += 4) {
+        sum += float(h[base + d])     * float(weight[d]);
+        sum += float(h[base + d + 1]) * float(weight[d + 1]);
+        sum += float(h[base + d + 2]) * float(weight[d + 2]);
+        sum += float(h[base + d + 3]) * float(weight[d + 3]);
+    }
+
+    output[gid] = float(1.0f / (1.0f + exp(-sum)));
+}
