@@ -32,6 +32,29 @@ final class SiftFormerTests: XCTestCase {
         XCTAssertEqual(s.last, 20)
     }
 
+    func testDriverStateFromLabel() {
+        XCTAssertEqual(SiftFormer.DriverState(label: "주의분산"), .distracted)
+        XCTAssertEqual(SiftFormer.DriverState(label: "Drowsy"), .drowsy)
+        XCTAssertEqual(SiftFormer.DriverState(label: "정상"), .normal)
+        XCTAssertNil(SiftFormer.DriverState(label: "xyz"))
+    }
+
+    func testBenchmarkResultReport() {
+        let r = SiftFormer.BenchmarkResult(
+            total: 4, correct: 3,
+            perClassCorrect: [1, 1, 1, 0], perClassTotal: [1, 1, 1, 1],
+            confusion: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0]],
+            elapsed: 2.0)
+        XCTAssertEqual(r.total, 4)
+        XCTAssertEqual(r.accuracy, 0.75, accuracy: 0.001)
+        XCTAssertEqual(r.accuracy(for: .violence), 0.0, accuracy: 0.001)
+        XCTAssertEqual(r.accuracy(for: .normal), 1.0, accuracy: 0.001)
+        let report = r.report
+        XCTAssertFalse(report.isEmpty)
+        XCTAssertTrue(report.contains("75.00%"))
+        XCTAssertTrue(report.contains("Distracted"))
+    }
+
     // NOTE: full inference is GPU-only and is verified on-device (iOS).
     // See README → "Verification". `swift test` on a macOS host intentionally
     // avoids running the Metal pipeline.

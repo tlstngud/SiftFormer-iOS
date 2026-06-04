@@ -140,6 +140,70 @@ Full validation set (2000 videos): **99.35%** (정상 99.2 / 졸음 99.0 / 주�
 
 ---
 
+## Benchmarking
+
+Measure on-device accuracy on **your own labeled videos** — the same pipeline the
+model was validated with (decode → preprocess → classify, all on the GPU).
+
+Lay out a folder with one subfolder per class (English **or** Korean names):
+
+```
+testset/
+  normal/      *.mp4
+  drowsy/      *.mp4
+  distracted/  *.mp4
+  violence/    *.mp4
+```
+
+```swift
+let classifier = try SiftFormer()
+let items = SiftFormer.labeledVideos(inDirectory: testSetURL)
+
+let result = await classifier.benchmark(videos: items) { done, total in
+    print("\(done)/\(total)")
+}
+
+print(result.report)
+// SiftFormer benchmark — 400 videos · 98.75% (395/400) · 286s
+//   Normal       97.0% (97/100)
+//   Drowsy       99.0% (99/100)
+//   Distracted   99.0% (99/100)
+//   Violence    100.0% (100/100)
+//   confusion (row = truth → N/Dr/Di/V): ...
+
+result.accuracy                  // 0.9875
+result.accuracy(for: .drowsy)    // 0.99
+result.confusion                 // [[97,1,2,0], [0,99,1,0], ...]
+```
+
+Or pass `(url, label)` pairs directly:
+
+```swift
+let items: [(url: URL, label: SiftFormer.DriverState)] = [(clipA, .normal), (clipB, .drowsy)]
+let result = await classifier.benchmark(videos: items)
+```
+
+Inference latency:
+
+```swift
+let (avgMs, p50Ms, fps) = classifier.measureLatency()   // run on a real device
+```
+
+### Reference accuracy
+
+Held-out test set of driver-facing in-vehicle footage:
+
+| Where | Set | Accuracy |
+|---|---|---|
+| **iPhone 16 Pro Max** — on-device (this SDK) | 400 videos | **98.75%** |
+| PyTorch reference | 2000 videos | 99.35% |
+
+Per class (on-device): Normal 97% · Drowsy 99% · Distracted 99% · Violence 100%.
+
+> ⚠️ The model is trained on **driver-facing, in-vehicle** footage. A desk/selfie
+> front-camera view is out-of-distribution and won't give meaningful predictions —
+> point the camera at a driver (or benchmark real clips).
+
 ## Model card
 
 - **Weights:** [koreashin/siftformer-1.5](https://huggingface.co/koreashin/siftformer-1.5) (Apache-2.0)
