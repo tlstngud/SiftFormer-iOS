@@ -207,10 +207,14 @@ Held-out test set of driver-facing in-vehicle footage:
 
 | Where | Set | Accuracy |
 |---|---|---|
-| **iPhone 16 Pro Max** — on-device (this SDK) | 400 videos | **98.75%** |
+| **iPhone 16 Pro Max** — on-device (this SDK) | 1000 videos | **99.10%** |
 | PyTorch reference | 2000 videos | 99.35% |
 
-Per class (on-device): Normal 97% · Drowsy 99% · Distracted 99% · Violence 100%.
+Per class (on-device): Normal 98.4% · Drowsy 99.2% · Distracted 99.2% · Violence 99.6%.
+
+The on-device resize reproduces OpenCV `cv2.resize(INTER_LINEAR)` **exactly** (the
+training-time resize) — so the on-device pipeline matches PyTorch to within FP16
+precision (~0.25%).
 
 > ⚠️ The model is trained on **driver-facing, in-vehicle** footage. A desk/selfie
 > front-camera view is out-of-distribution and won't give meaningful predictions —

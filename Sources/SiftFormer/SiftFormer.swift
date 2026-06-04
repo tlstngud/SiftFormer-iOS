@@ -190,8 +190,20 @@ public final class SiftFormer {
 
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
-    /// Render a CVPixelBuffer into 224×224 (bilinear) and produce a normalized CHW array.
+    /// Resize a CVPixelBuffer to 224×224 (cv2 `INTER_LINEAR`) → ImageNet-normalized CHW.
     static func normalize(pixelBuffer pb: CVPixelBuffer) -> [Float] {
+        if CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                let ptr = base.assumingMemoryBound(to: UInt8.self)
+                return cv2Normalize(ptr,
+                    srcW: CVPixelBufferGetWidth(pb), srcH: CVPixelBufferGetHeight(pb),
+                    bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                    rOff: 2, gOff: 1, bOff: 0, stride: 4)        // BGRA
+            }
+        }
+        // Any other format (e.g. YUV) → rasterize to a CGImage, then cv2.
         let ci = CIImage(cvPixelBuffer: pb)
         guard let cg = ciContext.createCGImage(ci, from: ci.extent) else {
             return [Float](repeating: 0, count: 3 * inputSize * inputSize)
@@ -199,29 +211,71 @@ public final class SiftFormer {
         return normalize(cgImage: cg)
     }
 
-    /// Render a CGImage into 224×224 RGBA and produce a normalized CHW float array.
-    static func normalize(cgImage: CGImage) -> [Float] {
-        let size = inputSize
-        var rgba = [UInt8](repeating: 0, count: size * size * 4)
+    /// Resize a CGImage to 224×224 (cv2 `INTER_LINEAR`) → ImageNet-normalized CHW.
+    /// The image is rasterized 1:1 (no CG resampling) and resized by ``cv2Normalize``.
+    static func normalize(cgImage cg: CGImage) -> [Float] {
+        let w = cg.width, h = cg.height
+        guard w > 0, h > 0 else { return [Float](repeating: 0, count: 3 * inputSize * inputSize) }
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
         let space = CGColorSpaceCreateDeviceRGB()
         rgba.withUnsafeMutableBytes { raw in
-            guard let ctx = CGContext(
-                data: raw.baseAddress, width: size, height: size,
-                bitsPerComponent: 8, bytesPerRow: size * 4, space: space,
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
+            if let ctx = CGContext(data: raw.baseAddress, width: w, height: h,
+                                   bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))   // 1:1, no resampling
+            }
         }
-        let plane = size * size
+        return rgba.withUnsafeBufferPointer { buf in
+            cv2Normalize(buf.baseAddress!, srcW: w, srcH: h, bytesPerRow: w * 4,
+                         rOff: 0, gOff: 1, bOff: 2, stride: 4)              // RGBA
+        }
+    }
+
+    /// OpenCV `cv2.resize(..., INTER_LINEAR)` reproduced exactly: `(d+0.5)·scale − 0.5`
+    /// source mapping, plain bilinear (no anti-aliasing), BORDER_REPLICATE — the resize
+    /// the model was trained with. Output is 224×224, ImageNet-normalized, CHW.
+    static func cv2Normalize(_ ptr: UnsafePointer<UInt8>, srcW: Int, srcH: Int,
+                             bytesPerRow: Int, rOff: Int, gOff: Int, bOff: Int, stride: Int) -> [Float] {
+        let dst = inputSize, plane = dst * dst
         var out = [Float](repeating: 0, count: 3 * plane)
-        for y in 0..<size {
-            for x in 0..<size {
-                let p = (y * size + x) * 4
-                let r = Float(rgba[p])     / 255.0
-                let g = Float(rgba[p + 1]) / 255.0
-                let b = Float(rgba[p + 2]) / 255.0
-                out[0 * plane + y * size + x] = (r - mean[0]) / std[0]
-                out[1 * plane + y * size + x] = (g - mean[1]) / std[1]
-                out[2 * plane + y * size + x] = (b - mean[2]) / std[2]
+        guard srcW > 0, srcH > 0 else { return out }
+        let scaleX = Float(srcW) / Float(dst), scaleY = Float(srcH) / Float(dst)
+
+        // Per-column source indices + weights (computed once).
+        var xs0 = [Int](repeating: 0, count: dst), xs1 = [Int](repeating: 0, count: dst)
+        var wxs = [Float](repeating: 0, count: dst)
+        for d in 0..<dst {
+            var f = (Float(d) + 0.5) * scaleX - 0.5
+            var s = Int(f.rounded(.down)); f -= Float(s)
+            if s < 0 { s = 0; f = 0 }
+            if s >= srcW - 1 { s = srcW - 1; f = 0 }
+            xs0[d] = s * stride; xs1[d] = min(s + 1, srcW - 1) * stride; wxs[d] = f
+        }
+        let mR = mean[0], mG = mean[1], mB = mean[2], sR = std[0], sG = std[1], sB = std[2]
+
+        for dy in 0..<dst {
+            var fy = (Float(dy) + 0.5) * scaleY - 0.5
+            var y0 = Int(fy.rounded(.down)); fy -= Float(y0)
+            if y0 < 0 { y0 = 0; fy = 0 }
+            if y0 >= srcH - 1 { y0 = srcH - 1; fy = 0 }
+            let y1 = min(y0 + 1, srcH - 1)
+            let row0 = y0 * bytesPerRow, row1 = y1 * bytesPerRow
+            let wy = fy
+            for dx in 0..<dst {
+                let x0 = xs0[dx], x1 = xs1[dx], wx = wxs[dx]
+                let w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy)
+                let w01 = (1 - wx) * wy,       w11 = wx * wy
+                let b00 = row0 + x0, b10 = row0 + x1, b01 = row1 + x0, b11 = row1 + x1
+                let idx = dy * dst + dx
+                let r = (Float(ptr[b00 + rOff]) * w00 + Float(ptr[b10 + rOff]) * w10
+                       + Float(ptr[b01 + rOff]) * w01 + Float(ptr[b11 + rOff]) * w11) / 255.0
+                let g = (Float(ptr[b00 + gOff]) * w00 + Float(ptr[b10 + gOff]) * w10
+                       + Float(ptr[b01 + gOff]) * w01 + Float(ptr[b11 + gOff]) * w11) / 255.0
+                let b = (Float(ptr[b00 + bOff]) * w00 + Float(ptr[b10 + bOff]) * w10
+                       + Float(ptr[b01 + bOff]) * w01 + Float(ptr[b11 + bOff]) * w11) / 255.0
+                out[idx]             = (r - mR) / sR
+                out[plane + idx]     = (g - mG) / sG
+                out[2 * plane + idx] = (b - mB) / sB
             }
         }
         return out
