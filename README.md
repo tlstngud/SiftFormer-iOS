@@ -77,6 +77,12 @@ let result = try classifier.predict(normalizedFrames: frames)
 
 ---
 
+## Example app
+
+A runnable SwiftUI camera demo (live camera → 15 s → classify) is in
+[`Examples/CameraDemo`](Examples/CameraDemo) — copy three files into a new iOS
+app target and run.
+
 ## Result
 
 ```swift
